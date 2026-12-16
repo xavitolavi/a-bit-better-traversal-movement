@@ -1,10 +1,28 @@
-A Bit Better Traversal Movement  v1.3.1
+A Bit Better Traversal Movement  v1.4.0
 Final Fantasy VII Rebirth (PC, game version 1.0.0.5 or 1.0.0.4)
 
 Makes moving around the field feel less locked and stiff: faster traversal animations (vaults, drops, climbing walls,
 ladders, ropes, narrow gaps), snappier run starts, stops and turns, steering while falling,
 longer dodge rolls that can carry you off small ledges, landing where you actually fall, no running in place
 against walls, a camera that follows you down when you drop off a ledge, and more. Every setting is in TraversalSpeed.ini and applies live while you play.
+
+WHAT'S NEW IN 1.4
+- Rolling off a high edge now falls and lands: when a roll leaves the ground over a drop of 2 m or more, the game
+  plays its normal fall and landing instead of finishing the roll in mid-air and standing up
+  ([roll] fall_after_roll_off, fall_min_height, fall_roll_speed). A roll that starts right at a drop rolls off it
+  instead of turning into a jump-down.
+- Big jumps (more than 3 m) keep their landing roll or kneel: moving the stick only ends that landing after
+  0.45 s, so it plays out without leaving you standing still ([transitions] big_landing_height,
+  big_landing_move_after). The button still ends it at once.
+- Landing steering only turns the character during landing rolls; kneeling and getting-up landings keep their
+  facing.
+- Jump-down prompts: drops are detected more reliably and the prompt shows closer to the edge (drop_prompt_reach
+  now 0.45; an existing ini keeps its own value).
+- Optional: [speed] short_fall speeds up the arms-up start of a fall on short drops (1 = off, the default).
+- Works with UE4SS: the mod's game hooks now use a form UE4SS 3.0.1 reads correctly (before, UE4SS mods that hook
+  the same game function could crash the game at start-up), and it chains with other mods that hook the same
+  functions, such as Final Foliage Reenabled.
+Updating: just replace dwmapi.dll. Your TraversalSpeed.ini keeps your values and gets the new keys on the first start.
 
 WHAT'S NEW IN 1.3.1
 - Rolling off ledges reaches more places: drops deeper than max_drop are allowed too when the ground below is part

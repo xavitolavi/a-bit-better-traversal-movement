@@ -24,6 +24,16 @@ Moving around the world in Rebirth can feel locked in and stiff: every ledge pla
 [*][b]Everything live-tunable[/b] - one commented ini file, changes apply within a second while the game runs (the [i][camera][/i] options need a game restart).
 [/list]
 
+[size=4][b]What's new in 1.4[/b][/size]
+[list]
+[*][b]Roll off a high edge, fall and land[/b] - a roll that leaves the ground over a drop of 2 m or more now falls and lands like a normal fall instead of finishing the roll in mid-air ([i]fall_after_roll_off[/i]). A roll right at a drop rolls off it instead of turning into a jump-down.
+[*][b]Big landings play out[/b] - after a jump of more than 3 m, moving the stick ends the landing roll or kneel only after 0.45 s, so it isn't cut short and you don't stand still afterwards ([i]big_landing_move_after[/i]).
+[*][b]Landing steering only for rolls[/b] - kneeling and getting-up landings keep their facing.
+[*][b]Jump-down prompts[/b] - drops are detected more reliably and the prompt shows closer to the edge.
+[*][b]Works with UE4SS[/b] - the hooks now use a form UE4SS 3.0.1 reads correctly, and they chain with other mods hooking the same functions (such as Final Foliage Reenabled).
+[*][b]Updating:[/b] just replace dwmapi.dll; your ini keeps your values and gets the new keys on the first start.
+[/list]
+
 [size=4][b]What's new in 1.3.1[/b][/size]
 [list]
 [*][b]Roll off more ledges[/b] - deeper drops are allowed when the ground below is part of the game's own walkable area (lower floors, broken floors, the level below a platform), up to 25 m. Out-of-bounds ground isn't part of it, so those edges still stop you ([i]max_drop_walkable[/i]).

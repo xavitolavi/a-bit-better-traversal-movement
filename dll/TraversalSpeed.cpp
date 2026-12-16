@@ -164,6 +164,9 @@ static const wchar_t* GROUP_KEY[G_COUNT] = { L"up", L"down", L"cliff_stop", L"la
 static const wchar_t* GROUP_DEF[G_COUNT] = { L"1.1", L"1.35", L"1.35", L"1.15", L"1.25", L"1.25", L"1.2", L"1.3", L"1.2", L"1.25", L"1.25" };
 static const char* GROUP_LOG[G_COUNT] = { "up", "down", "cliff stop", "land", "climb wall", "ladder", "rope", "squeeze", "run start", "run stop", "turn" };
 static float g_speed[G_COUNT] = { 1.1f, 1.35f, 1.35f, 1.15f, 1.25f, 1.25f, 1.2f, 1.3f, 1.2f, 1.25f, 1.25f };
+static float g_shortFall = 1.f, g_shortFallH = 180.f, g_shortBlend = 0.25f;
+static std::atomic<double> g_shortWinUntil{-1.0};   // pose blends stretched until this time (short traversal fall)
+static double NowSec() { LARGE_INTEGER f, c; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&c); return (double)c.QuadPart / (double)f.QuadPart; }
 struct CustomRate { std::string prefix; float rate; };
 static std::vector<CustomRate> g_custom;   // [speed] custom=Prefix:rate,Prefix:rate (any animation family, overrides the groups)
 static bool g_enabled = true;
@@ -251,12 +254,20 @@ struct SteerCfg {
     float landCancelMove = 0.15f;                           // [transitions] landing_cancel_move
     uint32_t landCancelFlags = 0x21EF;                      // [transitions] landing_cancel_flags (hex, hidden)
     float rollDistStand = 1.6f, rollMaxRise = 60.f;         // [roll] distance_standing, max_rise (cm)
+    int rollFall = 1;                                       // [roll] fall_after_roll_off: 0 off, 1 fall + landing, 2 landing only
+    float rollFallMinH = 200.f;                             // [roll] fall_min_height (cm below the feet)
+    float rollOffFF = 3.f;                                  // [roll] fall_roll_speed: roll animation speed in the air after a roll-off
+    float bigLandH = 300.f;                                 // [transitions] big_landing_height (cm)
+    float bigLandMoveAfter = 0.45f;                         // [transitions] big_landing_move_after (s)
     float dropPromptReach = 1.f;                            // [traversal] drop_prompt_reach (share of prompt_reach)
     float maxDropWalk = 2500.f;                             // [roll] max_drop_walkable (cm; landing on the walkable map)
 };
 static SteerCfg g_steer;
 struct HandAnim { uintptr_t seq; char pc[8]; bool right; };          // wall-hand animation per character folder (PC0000, PC0009, ...)
 static HandAnim g_handAnims[8]; static volatile LONG g_handN = 0;
+struct FallAnim { uintptr_t loop, land, shortAlt, roll; char pc[8]; };  // N_Fall01_1 / N_Fall01_2 / short_fall_anim per character folder
+static std::string g_shortAnimName = "";               // [traversal] short_fall_anim (empty = off)
+static FallAnim g_fallAnims[16]; static volatile LONG g_fallN = 0;
 static std::string g_handAnimName = "N_Door21_Open_Loop";   // [traversal] wall_hand_anim
 static uintptr_t g_charRoots[2][256]; static std::atomic<int> g_charFront{0}; static std::atomic<int> g_charCount[2];   // other characters' root components
 
@@ -303,6 +314,10 @@ static const char* RELEASE_INI =
     "run_stop=1.25\r\n"
     "; turning around while running, and turning on the spot\r\n"
     "turn=1.25\r\n"
+    "; the start of a fall (arms going up) on SHORT drops: extra speed, when the ground is less than short_fall_height cm\r\n"
+    ";   below the feet as he starts falling (1 = off). Real falls keep the normal speed\r\n"
+    "short_fall=1.0\r\n"
+    "short_fall_height=180\r\n"
     "; animations that always play at normal speed (name prefixes, comma-separated): the small automatic hop up or down a\r\n"
     "; step while walking looks frozen for a moment when sped up\r\n"
     "normal_speed=N_Jump03,N_Jump04\r\n"
@@ -337,6 +352,14 @@ static const char* RELEASE_INI =
     ";   (the map the party and enemies walk on: lower floors, broken floors, water areas you reach later anyway).\r\n"
     ";   Out-of-bounds ground isn't on it, so those edges still stop the roll.  0 = off (max_drop only)\r\n"
     "max_drop_walkable=2500\r\n"
+    "; a roll that goes off a high edge (see fall_min_height): 1 = falls and lands like a normal fall, 0 = finishes the roll\r\n"
+    ";   in the air and stands up (as before)\r\n"
+    "fall_after_roll_off=1\r\n"
+    "; only for drops at least this many cm below the feet (smaller ones keep the roll)\r\n"
+    "fall_min_height=200\r\n"
+    "; how fast the rest of the roll plays once he is in the air, so the game's own fall and landing take over\r\n"
+    ";   (higher = the fall starts sooner, lower = smoother hand-over)\r\n"
+    "fall_roll_speed=3\r\n"
     "; distance (like the setting above) for a roll started from standing still, where the game's own roll is shorter\r\n"
     "distance_standing=1.6\r\n"
     "; rolling uphill keeps its stretch until it has climbed this many cm (higher = it went up onto something)\r\n"
@@ -390,7 +413,11 @@ static const char* RELEASE_INI =
     "side_angle=35\r\n"
     "; for ledges that lead DOWN (jump-downs): share of prompt_reach, so drops only offer the prompt closer to the edge\r\n"
     ";   than climbs and vaults (1 = same distance as prompt_reach)\r\n"
-    "drop_prompt_reach=0.6\r\n"
+    "drop_prompt_reach=0.45\r\n"
+    "; SHORT falls during a traversal (ground within [speed] short_fall_height): the game blends into its arms-up poses and\r\n"
+    ";   back out at touchdown almost instantly; every animation blend in that moment takes at least this many seconds\r\n"
+    ";   (0 = the game's own)\r\n"
+    "short_fall_blend=0.25\r\n"
     "\r\n"
     "[camera]\r\n"
     "; 1 = the camera follows the character down while falling (e.g. after rolling off a ledge) instead of catching up\r\n"
@@ -407,6 +434,11 @@ static const char* RELEASE_INI =
     "; landings after a drop: also let the stick end them, this many seconds in (0 = only the button ends a landing,\r\n"
     "; so the landing animation still plays while you run on)\r\n"
     "landing_cancel_move=0\r\n"
+    "; after a BIG jump (a fall of more than big_landing_height cm: he lands rolling or on his knees) moving the stick\r\n"
+    ";   only ends that landing after big_landing_move_after seconds, so the roll / kneel plays but he doesn't stand still\r\n"
+    ";   afterwards (the button ends it any time); smaller landings, vaults and climbs are unaffected\r\n"
+    "big_landing_height=300\r\n"
+    "big_landing_move_after=0.45\r\n"
     "; how long the game blends from one animation into the next, as a share of its own blend time (1 = normal,\r\n"
     "; smaller = snappier). blend: in and out of actions (vaults, drops, landings, climbs, rolls) and running\r\n"
     "blend=1\r\n"
@@ -489,6 +521,17 @@ static bool LoadIni() {
     }
     {   // [speed] custom=N_Narrow01:1.5,N_RopeSwing:1  (name prefix : speed, comma-separated)
         wchar_t cu[512] = {};
+        {   wchar_t sv[32];
+            if (!GetPrivateProfileStringW(L"speed", L"short_fall", L"", sv, 32, path)) { WritePrivateProfileStringW(L"speed", L"short_fall", L"1.0", path); WritePrivateProfileStringW(L"speed", L"short_fall_height", L"180", path); }
+            GetPrivateProfileStringW(L"speed", L"short_fall", L"1.0", sv, 32, path); float a = (float)_wtof(sv); g_shortFall = (a >= 1.f && a <= 6.f) ? a : 1.f;
+            GetPrivateProfileStringW(L"speed", L"short_fall_height", L"180", sv, 32, path); float b = (float)_wtof(sv); g_shortFallH = (b >= 20.f && b <= 1000.f) ? b : 180.f;
+            if (!GetPrivateProfileStringW(L"traversal", L"short_fall_blend", L"", sv, 32, path)) WritePrivateProfileStringW(L"traversal", L"short_fall_blend", L"0.25", path);
+            GetPrivateProfileStringW(L"traversal", L"short_fall_blend", L"0.25", sv, 32, path); float bl = (float)_wtof(sv); g_shortBlend = (bl >= 0.f && bl <= 1.f) ? bl : 0.25f;
+            wchar_t an[64];
+            if (!GetPrivateProfileStringW(L"traversal", L"short_fall_anim", L"", an, 64, path)) an[0] = 0;   // experiment, not written
+            char a8[64] = {}; WideCharToMultiByte(CP_UTF8, 0, an, -1, a8, 63, nullptr, nullptr);
+            if (g_shortAnimName != a8) { g_shortAnimName = a8; for (LONG i = 0; i < g_fallN; ++i) g_fallAnims[i].shortAlt = 0; g_fallN = 0; }
+        }
         if (!GetPrivateProfileStringW(L"speed", L"custom", L"\x01", cu, 512, path) || cu[0] == 1) {
             WritePrivateProfileStringW(L"speed", L"custom", L"", path); cu[0] = 0;
         }
@@ -595,7 +638,21 @@ static bool LoadIni() {
     GetPrivateProfileStringW(L"roll", L"max_rise", L"60", v, 32, path); sc.rollMaxRise = (float)_wtof(v);
     if (!(sc.rollDistStand >= 0.5f && sc.rollDistStand <= 3.f)) sc.rollDistStand = sc.rollDist;
     if (!(sc.rollMaxRise >= 0.f && sc.rollMaxRise <= 300.f)) sc.rollMaxRise = 60.f;
-    if (!GetPrivateProfileStringW(L"traversal", L"drop_prompt_reach", L"", v, 32, path)) WritePrivateProfileStringW(L"traversal", L"drop_prompt_reach", L"0.6", path);
+    if (!GetPrivateProfileStringW(L"roll", L"fall_after_roll_off", L"", v, 32, path)) WritePrivateProfileStringW(L"roll", L"fall_after_roll_off", L"1", path);
+    sc.rollFall = GetPrivateProfileIntW(L"roll", L"fall_after_roll_off", 1, path); if (sc.rollFall < 0 || sc.rollFall > 2) sc.rollFall = 1;
+    if (!GetPrivateProfileStringW(L"roll", L"fall_min_height", L"", v, 32, path)) WritePrivateProfileStringW(L"roll", L"fall_min_height", L"200", path);
+    GetPrivateProfileStringW(L"roll", L"fall_min_height", L"200", v, 32, path); sc.rollFallMinH = (float)_wtof(v);
+    if (!(sc.rollFallMinH >= 40.f && sc.rollFallMinH <= 2000.f)) sc.rollFallMinH = 200.f;
+    if (!GetPrivateProfileStringW(L"roll", L"fall_roll_speed", L"", v, 32, path)) WritePrivateProfileStringW(L"roll", L"fall_roll_speed", L"3", path);
+    GetPrivateProfileStringW(L"roll", L"fall_roll_speed", L"3", v, 32, path); sc.rollOffFF = (float)_wtof(v);
+    if (!(sc.rollOffFF >= 1.f && sc.rollOffFF <= 10.f)) sc.rollOffFF = 3.f;
+    if (!GetPrivateProfileStringW(L"transitions", L"big_landing_height", L"", v, 32, path)) WritePrivateProfileStringW(L"transitions", L"big_landing_height", L"300", path);
+    GetPrivateProfileStringW(L"transitions", L"big_landing_height", L"300", v, 32, path); sc.bigLandH = (float)_wtof(v);
+    if (!(sc.bigLandH >= 50.f && sc.bigLandH <= 5000.f)) sc.bigLandH = 300.f;
+    if (!GetPrivateProfileStringW(L"transitions", L"big_landing_move_after", L"", v, 32, path)) WritePrivateProfileStringW(L"transitions", L"big_landing_move_after", L"0.45", path);
+    GetPrivateProfileStringW(L"transitions", L"big_landing_move_after", L"0.45", v, 32, path); sc.bigLandMoveAfter = (float)_wtof(v);
+    if (!(sc.bigLandMoveAfter >= 0.f && sc.bigLandMoveAfter <= 3.f)) sc.bigLandMoveAfter = 0.45f;
+    if (!GetPrivateProfileStringW(L"traversal", L"drop_prompt_reach", L"", v, 32, path)) WritePrivateProfileStringW(L"traversal", L"drop_prompt_reach", L"0.45", path);
     GetPrivateProfileStringW(L"traversal", L"drop_prompt_reach", L"1", v, 32, path); sc.dropPromptReach = (float)_wtof(v);
     if (!(sc.dropPromptReach > 0.f && sc.dropPromptReach <= 1.f)) sc.dropPromptReach = 1.f;
     if (!GetPrivateProfileStringW(L"roll", L"max_drop_walkable", L"", v, 32, path)) WritePrivateProfileStringW(L"roll", L"max_drop_walkable", L"2500", path);
@@ -655,7 +712,10 @@ static Group Classify(const std::string& n) {
 static uintptr_t g_animSeqClass = 0;
 static int g_rateOff = 0;
 
-struct Entry { uint32_t nameIdx; uintptr_t outer; int8_t group; };
+struct Entry { uint32_t nameIdx; uintptr_t outer; int8_t group; bool fallStart = false; };
+// fall-start animations (arms up): sped up on short falls by the game thread ([speed] short_fall)
+static uintptr_t g_fallStartSeq[32]; static float g_fallStartRate[32]; static std::atomic<int> g_fallStartN{0};
+static volatile uint8_t g_shortFallOn = 0;
 static std::unordered_map<uintptr_t, Entry> g_seen;   // AnimSequence object -> classification
 
 template <class F> static void ForEachObject(F fn) {
@@ -700,6 +760,7 @@ static bool FindAnimSequenceClass() {
 
 // diagnostic: every ProcessEvent call on the Acrobacias prompt widget (FieldAction_Command_C), by function and caller chain
 static const bool kDiag = false;   // diagnostics (watch file, prompt widget log, request log, edge-check log): off for release
+static const bool kDiagEdge = false;          // test builds: log the roll edge carry / stretch / edge checks, roll-off steps, drop checks
 static std::atomic<uintptr_t> g_iconClass{0};
 struct IconCall { uint64_t key; uint32_t fnName; unsigned n; uintptr_t ex[30]; int ne; uint8_t logged; };
 static IconCall g_ic[64]; static volatile LONG g_icN = 0;
@@ -707,6 +768,9 @@ static unsigned g_appliedGen = 0;
 static uintptr_t g_pcClass = 0;
 static std::atomic<uintptr_t> g_pc{0};
 static std::atomic<uintptr_t> g_playSlotFn{0}, g_stopSlotFn{0};   // UAnimInstance::PlaySlotAnimationAsDynamicMontage / StopSlotAnimation
+static std::atomic<uintptr_t> g_montStopFn{0}, g_montCurFn{0};   // UAnimInstance::Montage_Stop / GetCurrentActiveMontage
+static std::atomic<uintptr_t> g_rollMontage{0};                  // the montage a roll-off stopped (logged by the main thread)
+static volatile uint8_t g_rollFallBlock = 0;                      // after a roll-off, until he lands: no traversal
 static std::atomic<uintptr_t> g_traceFn{0}, g_kslCdo{0};   // UKismetSystemLibrary::LineTraceSingle and the library default object
 static std::atomic<uintptr_t> g_floorFn{0};       // UFunction UCharacterMovementComponent::K2_ComputeFloorDist
 static std::atomic<uintptr_t> g_setLocFn{0};      // UFunction AActor::K2_SetActorLocation (found by the object walk)
@@ -720,11 +784,13 @@ static uintptr_t g_resParamObj = 0;                // /Game/DataObject/Resident/
 
 static void Pass() {
     DrainEdgeEvents();
+    { uintptr_t mo = g_rollMontage.exchange(0); static unsigned n = 0; if (mo && ++n <= 20) Log("  roll-off: stopped montage %s", ObjName(mo).c_str()); }
     bool changed = LoadIni();
     if (changed) g_seen.clear();   // re-classify everything (normal_speed may have changed)
     unsigned matched = 0, written = 0, newly = 0, perGroup[G_COUNT] = {}, keptNormal = 0, customN = 0;
     std::unordered_map<uintptr_t, Entry> next; next.reserve(g_seen.size() + 64);
     uintptr_t charRoots[256]; int charN = 0; std::vector<uintptr_t> charCand; charCand.reserve(512);
+    uintptr_t fsSeq[32] = {}; float fsRate[32] = {}; int fsN = 0;
     uintptr_t pc = 0;
     ForEachObject([&](uintptr_t obj) {
         uintptr_t cls = 0;
@@ -738,6 +804,16 @@ static void Pass() {
                 if (outer && ObjName(outer) == "/Game/DataObject/Resident/ResidentParameter") g_resParamObj = obj;
             }
         }
+        if (!g_montStopFn.load() || !g_montCurFn.load()) {
+            uint32_t ni = 0;
+            if (Rd(obj + OFF_UObject_Name, ni)) {
+                const std::string& n = NameStr(ni);
+                if ((n == "Montage_Stop" || n == "GetCurrentActiveMontage") && ObjName(cls) == "Function") {
+                    uintptr_t outer = 0; Rd(obj + OFF_UObject_Outer, outer);
+                    if (outer && ObjName(outer) == "AnimInstance") (n[0] == 'M' ? g_montStopFn : g_montCurFn).store(obj);
+                }
+            }
+        }
         if (!g_playSlotFn.load() || !g_stopSlotFn.load()) {
             uint32_t ni = 0;
             if (Rd(obj + OFF_UObject_Name, ni)) {
@@ -745,6 +821,27 @@ static void Pass() {
                 if ((n == "PlaySlotAnimationAsDynamicMontage" || n == "StopSlotAnimation") && ObjName(cls) == "Function") {
                     uintptr_t outer = 0; Rd(obj + OFF_UObject_Outer, outer);
                     if (outer && ObjName(outer) == "AnimInstance") (n[0] == 'P' ? g_playSlotFn : g_stopSlotFn).store(obj);
+                }
+            }
+        }
+        if (cls == g_animSeqClass && g_fallN < 16) {
+            uint32_t ni = 0;
+            if (Rd(obj + OFF_UObject_Name, ni) && (Starts(NameStr(ni), "N_Fall") || Starts(NameStr(ni), "N_Jump") || Starts(NameStr(ni), "N_Avoid01"))) {   // FName splits a trailing _1 off as its number
+                std::string n = ObjName(obj);
+                bool alt = !g_shortAnimName.empty() && n == g_shortAnimName;
+                if (n == "N_Fall01_1" || n == "N_Fall01_2" || n == "N_Avoid01_0" || alt) {
+                    uintptr_t outer = 0; Rd(obj + OFF_UObject_Outer, outer);
+                    std::string path = outer ? ObjName(outer) : std::string();
+                    size_t at = path.find("/Player/PC");
+                    if (at != std::string::npos && path.find("/Neutral00/") != std::string::npos) {
+                        char pc[8] = {}; memcpy(pc, path.c_str() + at + 8, 6);
+                        LONG k = 0; while (k < g_fallN && strcmp(g_fallAnims[k].pc, pc)) ++k;
+                        if (k == g_fallN) { g_fallAnims[k] = FallAnim{}; memcpy(g_fallAnims[k].pc, pc, 7); }
+                        uintptr_t& slot = alt ? g_fallAnims[k].shortAlt : n == "N_Avoid01_0" ? g_fallAnims[k].roll : (n == "N_Fall01_1" ? g_fallAnims[k].loop : g_fallAnims[k].land);
+                        bool isNew = slot != obj; slot = obj;
+                        if (k == g_fallN) InterlockedIncrement(&g_fallN);
+                        if (isNew) Log("fall animation %s for %s", n.c_str(), pc);
+                    }
                 }
             }
         }
@@ -839,6 +936,7 @@ static void Pass() {
             std::string nm = NameStr(nameIdx);
             int32_t num = 0; Rd(obj + OFF_UObject_Name + 4, num);
             if (num > 0) nm += "_" + std::to_string(num - 1);
+            e.fallStart = Starts(nm, "N_Fall01_0") || Starts(nm, "N_Fall10_0");
             Group g = Classify(nm);
             std::string op = outer ? ObjName(outer) : std::string();
             bool ours = Starts(op, "/Game/Motion/Player/") || Starts(op, "/Game/Motion/FieldAction/");
@@ -861,8 +959,11 @@ static void Pass() {
         float want = 1.f, cur = 0.f;
         if (g_enabled && e.group < G_COUNT) want = g_speed[e.group];
         else if (g_enabled && e.group >= G_CUSTOM && e.group - G_CUSTOM < (int)g_custom.size()) want = g_custom[e.group - G_CUSTOM].rate;
+        if (e.fallStart && fsN < 32) { fsSeq[fsN] = obj; fsRate[fsN] = want; ++fsN; }
+        if (e.fallStart && g_shortFallOn) return;          // the game thread has it sped up for a short fall right now
         if (Rd(obj + g_rateOff, cur) && cur != want && WrFloat(obj + g_rateOff, want)) ++written;
     });
+    g_fallStartN.store(0); memcpy(g_fallStartSeq, fsSeq, sizeof(fsSeq)); memcpy(g_fallStartRate, fsRate, sizeof(fsRate)); g_fallStartN.store(fsN);
     g_seen.swap(next);
     {   // keep the characters near the player (RootComponent +0x138, RelativeLocation +0x11C in this build): towns load hundreds
         float pp[3] = {}; uintptr_t pawn = 0, proot = 0;
@@ -1008,6 +1109,18 @@ static float g_poseWritten[3] = { -2.f, -2.f, -2.f };
 static std::atomic<unsigned> g_poseScaled{0};
 static void ScalePoseRequest(uint8_t* a) {
     if (g_offPoseReq < 0 || !g_enabled) return;
+    const bool shortWin = g_shortBlend > 0.f && NowSec() < g_shortWinUntil.load();
+    if (shortWin && a[g_offPoseReq]) {   // short traversal fall: no snapping into / out of the arms-up poses
+        for (int k = 0; k < 3; ++k) {
+            if (g_offPoseT[k] < 0) continue;
+            float* f = reinterpret_cast<float*>(a + g_offPoseT[k]);
+            float v = *f;
+            if (v <= 0.f || v >= g_shortBlend || v == g_poseWritten[k]) continue;
+            *f = g_shortBlend; g_poseWritten[k] = g_shortBlend;
+            static unsigned n = 0; if (++n <= 60) Log("short fall: blend %s %.3f -> %.3f", k == 0 ? "normal" : k == 1 ? "low-priority" : "min", v, g_shortBlend);
+        }
+        return;
+    }
     const float s = g_steer.blend, mn = g_steer.blendMin;
     if (s == 1.f || !a[g_offPoseReq]) return;
     for (int k = 0; k < 3; ++k) {
@@ -1251,6 +1364,10 @@ static void SteerTick(float dt, uint8_t& prevMode, double& landT, double now, un
     prevMode = mode;
     bool active = (mode == 3 && sc.air) || (mode == 1 && sc.landing && now - landT < sc.window);
     if (!active) return;
+    if (mode == 1) {   // after landing: only steer a roll; a landing that isn't one (kneeling, getting up) keeps its facing
+        uint32_t act = 0;
+        if (!t.actReq || !Rd(t.actReq + 0x90, act) || act != 4) return;
+    }
     float right, fwd; if (!ReadInput(sc, right, fwd)) return;
     uintptr_t cm = 0; if (!Rd(t.pc + t.offCamMgr, cm) || !cm) return;
     float camYaw = 0; if (!Rd(cm + t.offCamYaw, camYaw)) return;
@@ -1494,7 +1611,7 @@ static bool DropOk(const SteerTargets& t, const float at[3], float dirX, float d
     if (!ok) ok = WalkableBelow(t, p, at[2] - halfH, maxDrop, g_steer.maxDropWalk, nullptr);
     static unsigned logged = 0;
     float drop = h.hit ? (at[2] - halfH) - h.z : 99999.f;
-    if (kDiag && logged < 40 && (!ok || !h.ok || drop > 30.f)) {   // edges only (flat ground isn't interesting)
+    if (kDiagEdge && logged < 40 && (!ok || !h.ok || drop > 30.f)) {   // edges only (flat ground isn't interesting)
         ++logged;
         Log("edge check %.0f cm ahead: %s, ground %.0f cm below his feet (limit %.0f) normal %.2f -> %s", ahead, h.ok ? (h.hit ? "hit" : "no ground") : "no trace",
             h.hit ? (at[2] - halfH) - h.z : -1.f, maxDrop, h.nz, ok ? "roll on" : "stop at the edge");
@@ -1531,6 +1648,52 @@ static float PromptMulWanted() {
     return g_handOn ? g_steer.wallHandPromptReach : g_steer.promptReach;
 }
 static void ApplyPromptMul() { if (g_prMul) *g_prMul = PromptMulWanted(); }
+static bool PlaySlot(uintptr_t ai, uintptr_t seq, float blendIn, float blendOut, float rate, int loops) {
+    uintptr_t fn = g_playSlotFn.load(); alignas(16) uint8_t parms[256];
+    if (!fn || !ai || !seq || !g_defaultSlotName) return false;
+    int32_t sz = 0; Rd(fn + 0x58, sz); if (sz <= 0 || sz > (int)sizeof(parms)) return false;
+    static int pA = -2, pS, pBI, pBO, pR, pL, pBT, pT;
+    if (pA == -2) { pA = FindProp(fn, "Asset"); pS = FindProp(fn, "SlotNodeName"); pBI = FindProp(fn, "BlendInTime"); pBO = FindProp(fn, "BlendOutTime");
+                    pR = FindProp(fn, "InPlayRate"); pL = FindProp(fn, "LoopCount"); pBT = FindProp(fn, "BlendOutTriggerTime"); pT = FindProp(fn, "InTimeToStartMontageAt"); }
+    if (pA < 0 || pS < 0 || pR < 0) return false;
+    memset(parms, 0, sz);
+    memcpy(parms + pA, &seq, 8); memcpy(parms + pS, &g_defaultSlotName, 4);
+    float trig = -1.f, st = 0.f;
+    if (pBI >= 0) memcpy(parms + pBI, &blendIn, 4); if (pBO >= 0) memcpy(parms + pBO, &blendOut, 4); memcpy(parms + pR, &rate, 4);
+    if (pL >= 0) memcpy(parms + pL, &loops, 4); if (pBT >= 0) memcpy(parms + pBT, &trig, 4); if (pT >= 0) memcpy(parms + pT, &st, 4);
+    g_peOrig(reinterpret_cast<void*>(ai), reinterpret_cast<void*>(fn), parms);
+    return true;
+}
+static void StopSlot(uintptr_t ai, float blendOut) {
+    uintptr_t fn = g_stopSlotFn.load(); alignas(16) uint8_t parms[64];
+    if (!fn || !ai || !g_defaultSlotName) return;
+    int32_t sz = 0; Rd(fn + 0x58, sz); if (sz <= 0 || sz > (int)sizeof(parms)) return;
+    int pB = FindProp(fn, "InBlendOutTime"), pS = FindProp(fn, "SlotNodeName"); if (pS < 0) return;
+    memset(parms, 0, sz); if (pB >= 0) memcpy(parms + pB, &blendOut, 4); memcpy(parms + pS, &g_defaultSlotName, 4);
+    g_peOrig(reinterpret_cast<void*>(ai), reinterpret_cast<void*>(fn), parms);
+}
+static const FallAnim* FallAnimFor(const SteerTargets& t) {
+    uintptr_t pcls = 0; Rd(t.pawn + OFF_UObject_Class, pcls); std::string pn = ObjName(pcls);
+    for (LONG i = 0; i < g_fallN; ++i) if (pn.compare(0, 6, g_fallAnims[i].pc) == 0) return &g_fallAnims[i];
+    return nullptr;
+}
+static struct { bool on = false, landed = false; double t0 = 0, landT = 0; uintptr_t ai = 0, land = 0; uint32_t lastAct = 0; } g_rollFallAnim;
+static struct { uintptr_t seq = 0; float rate = 1.f; double t0 = 0; } g_rollFF;   // roll animation fast-forwarded after a roll-off
+static void StopRollMontage(const SteerTargets& t) {
+    uintptr_t cur = g_montCurFn.load(), stop = g_montStopFn.load(); alignas(16) uint8_t parms[64];
+    if (!t.ai || !cur || !stop) return;
+    static int pRet = -2, pBO = -1, pM = -1, szC = 0, szS = 0;
+    if (pRet == -2) { pRet = FindProp(cur, "ReturnValue"); pBO = FindProp(stop, "InBlendOutTime"); pM = FindProp(stop, "Montage");
+                      Rd(cur + 0x58, szC); Rd(stop + 0x58, szS); }
+    uintptr_t mo = 0;
+    if (pRet >= 0 && szC > 0 && szC <= 64) { memset(parms, 0, szC); g_peOrig(reinterpret_cast<void*>(t.ai), reinterpret_cast<void*>(cur), parms); memcpy(&mo, parms + pRet, 8); }
+    if (!mo) { static unsigned n = 0; if (++n <= 20) Log("  roll-off: no montage playing (the roll is not a montage)"); return; }
+    g_rollMontage.store(mo);
+    if (pBO >= 0 && szS > 0 && szS <= 64) {
+        memset(parms, 0, szS); float bo = 0.15f; memcpy(parms + pBO, &bo, 4); if (pM >= 0) memcpy(parms + pM, &mo, 8);
+        g_peOrig(reinterpret_cast<void*>(t.ai), reinterpret_cast<void*>(stop), parms);
+    }
+}
 static void PlayWallHand(const SteerTargets& t, uintptr_t seq, const SteerCfg& sc) {
     uintptr_t fn = g_playSlotFn.load(); alignas(16) uint8_t parms[256];
     if (!fn || !g_defaultSlotName) return;
@@ -1584,6 +1747,7 @@ static DiagEntry g_diag[64]; static std::atomic<unsigned> g_diagW{0}; static uns
 static double g_diagLast = -100; static float g_ffPrev[3] = {}; static bool g_ffHavePrev = false;
 static volatile uint8_t g_blockParkour = 0;
 static volatile uint8_t g_rollEarly = 0;      // first roll_vault_start seconds of a roll: traversal still allowed
+static std::atomic<double> g_ledgeDropT{-100.0};   // last time the ledge search found a ledge that leads DOWN
 static volatile uint8_t g_carryOn = 0;       // edge carry in progress: the roll's own position writes are skipped
 static std::atomic<unsigned> g_carrySkips{0};
 static volatile uint8_t g_coolingNow = 0;     // diagnostic: inside the cooldown window
@@ -1621,14 +1785,27 @@ static void GameTick() {
     // last frame. In their marked ending (request flags 0x2000) with walkable floor right under the feet, the button or the
     // stick ends them the game's way and puts the character back into walking (SetMovementMode, vtable +0x5F8).
     {
-        static bool keyWas = false; static double tailT = -100; static unsigned nUp = 0;
+        static bool keyWas = false; static double tailT = -100, landT = -100; static unsigned nUp = 0;
+        static float fallZ0 = 0.f, lastDrop = 0.f; static uint8_t lastMode = 1;
+        // big jumps end in a roll (moving) or on the knees (standing): measure each fall from its start to touchdown
+        if (mode == 3 && lastMode != 3) fallZ0 = pos[2];
+        if (mode != 3 && lastMode == 3) { lastDrop = fallZ0 - pos[2]; landT = now; }
+        lastMode = mode;
         bool key = GameFocused() && (GetAsyncKeyState(sc.rollKey) & 0x8000);
         if (!key && g_xget) for (DWORD i = 0; i < 4 && !key; ++i) { XState s; if (g_xget(i, &s) == ERROR_SUCCESS && (s.buttons & 0x2000)) key = true; }
         uint32_t fl = 0; if (t.actReq) Rd(t.actReq + 0x54, fl);
         bool tail = sc.landCancel && t.actReq && (act & 8) && mode == 5 && (fl & 0x2000);
         if (!tail) tailT = -100; else if (tailT < 0) tailT = now;
         float r, f; bool stick = ReadInput(sc, r, f);
-        if (tail && ((key && !keyWas) || (stick && now - tailT >= sc.landCancelMove))) {
+        // the stick (moving / sprinting on) ends every ending early; after a BIG jump only once its roll / kneel has played
+        // (big_landing_move_after), so it is not cut short but he does not stand still afterwards either; the button: always
+        bool bigLanding = lastDrop > sc.bigLandH && now - landT < 3.0;
+        float moveAfter = bigLanding ? sc.bigLandMoveAfter : sc.landCancelMove;
+        {   static bool was = false; static double t0 = 0; static unsigned n = 0;   // how long big-landing endings last on their own
+            if (tail && bigLanding && !was) t0 = now;
+            if (!tail && was && bigLanding && ++n <= 20) Log("big landing ending lasted %.2f s (drop %.0f cm)", now - t0, lastDrop);
+            was = tail && bigLanding; }
+        if (tail && ((key && !keyWas) || (stick && now - tailT >= moveAfter))) {
             FloorProbe fp = ProbeFloor(t, pos, 40.f);
             if (fp.ok && fp.hit && fp.walkable && fp.dist < 12.f) {
                 uint32_t code = 0; Rd(t.actReq + 0x8C, code);
@@ -1670,10 +1847,48 @@ static void GameTick() {
     bool cooling = sc.cooldown > 0.f && now - m.travEndT < sc.cooldown;
     // no traversal during the fast part of a roll (roll_block seconds from its start, or until the game ends it)
     float rollAge = m.keyWas ? (float)(now - m.rollT0Block) : 0.f;
-    bool rollEarly = dodging && rollAge < sc.rollVaultStart;   // the very start of a roll may still turn into a traversal
+    // the very start of a roll may still turn into a climb or vault, but never into a jump-down: a roll at a drop
+    // rolls off it (roll-offs, fall_after_roll_off)
+    bool dropNear = now - g_ledgeDropT.load() < 0.35;
+    bool rollEarly = dodging && rollAge < sc.rollVaultStart && !(dropNear && sc.offLedges);
+    { static bool was = false; static unsigned n = 0; bool k2 = dodging && rollAge < sc.rollVaultStart && dropNear && sc.offLedges;
+      if (k2 && !was && ++n <= 30) Log("roll at a drop: no jump-down from this roll"); was = k2; }
     bool rollBlocking = dodging && !sc.rollVault && !rollEarly && (m.keyWas ? rollAge < sc.rollBlock : true);
+    { static double since = -1; if (g_rollFallBlock) { if (since < 0) since = now; if (mode == 1 || now - since > 1.5) { g_rollFallBlock = 0; since = -1; } } }
+    if (g_rollFF.seq && ((mode == 1 && now - g_rollFF.t0 > 0.05) || now - g_rollFF.t0 > 1.5)) {   // touchdown: the roll plays at its normal speed again
+        WrFloat(g_rollFF.seq + g_rateOff, g_rollFF.rate); g_rollFF.seq = 0;
+    }
+    {   // after a roll-off: log the action / mode changes for 2 s (what turns into a traversal?)
+        static double logUntil = 0; static uint32_t lastA = 0xFFFFFFFF; static uint8_t lastM = 0xFF;
+        static bool blockWas = false; if (g_rollFallBlock && !blockWas) logUntil = now + 2.0; blockWas = g_rollFallBlock != 0;
+        if (kDiagEdge && now < logUntil && (act != lastA || mode != lastM)) { uint32_t code = 0; if (t.actReq) Rd(t.actReq + 0x8C, code);
+            static unsigned n = 0; if (++n <= 150) Log("  after roll-off +%.2fs: action %X code %08X mode %u", now - (logUntil - 2.0), act, code, mode); }
+        lastA = act; lastM = mode;
+    }
+    if (g_rollFallAnim.on) {
+        auto& fa = g_rollFallAnim;
+        struct LastAct { uint32_t& r; uint32_t v; ~LastAct() { r = v; } } la{ fa.lastAct, act };
+        float r, f; bool stick = ReadInput(sc, r, f);
+        if (!fa.landed && mode == 1) {                         // touchdown: the landing, slightly faster like other landings
+            float lr = g_speed[G_LAND] > 0.f ? g_speed[G_LAND] : 1.f;
+            if (fa.land && PlaySlot(fa.ai, fa.land, 0.06f, 0.2f, lr, 1)) {
+                fa.landed = true; fa.landT = now;
+                static unsigned n = 0; if (++n <= 30) Log("  roll-off: landing played (%.2f s after the roll-off)", now - fa.t0);
+            } else {
+                static unsigned n = 0; if (++n <= 30) Log("  roll-off: no landing animation to play");
+                StopSlot(fa.ai, 0.15f); fa.on = false;
+            }
+        } else if (!fa.landed && (mode != 3 || now - fa.t0 > 3.0)) { StopSlot(fa.ai, 0.15f); fa.on = false; }   // traversal / swim / stuck
+        // after touchdown: a NEW roll (dodge starting again), a traversal, moving on, or done ends it (the old roll
+        // may still be marked as playing right after touchdown)
+        else if (fa.landed && (act == 8 || (fa.lastAct != 4 && act == 4) || (stick && now - fa.landT > 0.35) || now - fa.landT > 1.5)) {
+            static unsigned n = 0; if (++n <= 30) Log("  roll-off: landing ended after %.2f s (%s)", now - fa.landT,
+                act == 8 ? "traversal" : (fa.lastAct != 4 && act == 4) ? "new roll" : stick ? "moving on" : "done");
+            StopSlot(fa.ai, 0.15f); fa.on = false;
+        }
+    }
     g_rollEarly = rollEarly ? 1 : 0;
-    g_blockParkour = rollBlocking ? 1 : 0;
+    g_blockParkour = (rollBlocking || g_rollFallBlock) ? 1 : 0;
     g_coolingNow = cooling ? 1 : 0;
     g_coolParkour = (cooling && kCoolBlock) ? 1 : 0;
     if (dodging && !m.keyWas && mode == 1) {
@@ -1842,6 +2057,42 @@ static void GameTick() {
             }
         }
     }
+    {   // short falls: arms-up fall start played faster ([speed] short_fall) and, during traversals, replaced by
+        // short_fall_anim in the default slot until he lands. "Short" = ground within short_fall_height below the feet,
+        // 60 and 120 cm ahead along the horizontal velocity (under the lip there's always ground).
+        static bool on = false, alt = false; static uintptr_t altAi = 0;
+        if (!on && m.prevMode != 3 && mode == 3 && g_rateOff) {
+            float v[3] = {}; RdBytes(t.cmc + t.offVel, v, 12);
+            float hs = std::sqrt(v[0] * v[0] + v[1] * v[1]), dx = hs > 1.f ? v[0] / hs : 0.f, dy = hs > 1.f ? v[1] / hs : 0.f;
+            float best = 99999.f; bool any = false;
+            for (float d : { 60.f, 120.f }) {
+                float p[3] = { pos[0] + dx * d, pos[1] + dy * d, pos[2] };
+                TraceHit h = TraceDown(t, p, 96.f + g_shortFallH);
+                if (h.ok && h.hit) { float dr = (pos[2] - 96.f) - h.z; if (dr < best) best = dr; any = true; }
+            }
+            if (any && best < g_shortFallH) {
+                on = true;
+                if (act == 8) g_shortWinUntil.store(now + 3.0);
+                if (g_shortFall > 1.f) {
+                    int n = g_fallStartN.load();
+                    for (int i = 0; i < n; ++i) WrFloat(g_fallStartSeq[i] + g_rateOff, g_fallStartRate[i] * g_shortFall);
+                    g_shortFallOn = 1;
+                }
+                if (act == 8 && !g_shortAnimName.empty() && t.ai) {
+                    if (!g_defaultSlotName) g_defaultSlotName = FindDefaultSlot(t.ai);
+                    const FallAnim* fa = FallAnimFor(t);
+                    if (fa && fa->shortAlt && PlaySlot(t.ai, fa->shortAlt, g_shortBlend, g_shortBlend, 1.f, 1000)) { alt = true; altAi = t.ai; }
+                }
+                static unsigned k = 0; if (++k <= 40) Log("short fall: ground %.0f cm below the feet ahead, action %X, fall start x%.2f%s", best, act, g_shortFall, alt ? ", alternative animation" : "");
+            }
+        } else if (on && mode != 3) {
+            if (g_shortWinUntil.load() > now) g_shortWinUntil.store(now + 0.35);   // the touchdown blend too
+            int n = g_fallStartN.load();
+            if (g_shortFallOn) for (int i = 0; i < n; ++i) WrFloat(g_fallStartSeq[i] + g_rateOff, g_fallStartRate[i]);
+            if (alt) StopSlot(altAi, g_shortBlend);
+            g_shortFallOn = 0; on = false; alt = false;
+        }
+    }
     if (m.prevMode == 1 && mode == 3 && sc.offLedges && m.dirSet && now - m.rollT0 < 1.5) {   // left the ground mid-roll
         float v[3];
         float rad = CapsuleRadius(t);
@@ -1853,6 +2104,35 @@ static void GameTick() {
             float want = m.winSpeed; if (want > 800.f) want = 800.f;   // keep the speed he really had (no artificial boost)
             float along = v[0] * m.dirX + v[1] * m.dirY;
             if (along < want) { float nv[2] = { m.dirX * want, m.dirY * want }; WrBytes(t.cmc + t.offVel, nv, 8); ++m.edgeFalls; }
+            // a real drop (no floor within 80 cm below the feet): end the roll the game's own way, so its fall and
+            // landing play instead of the rest of the roll (same end sequence as the landing cancel, on the dodge bit)
+            TraceHit fl = TraceDown(t, pos, 96.f + sc.rollFallMinH);   // nothing within fall_min_height: a high drop
+            uint32_t a2 = 0;
+            if (sc.rollFall == 2 && fl.ok && !fl.hit && !g_rollFallAnim.on) {   // keep the roll in the air, land with the landing
+                if (!g_defaultSlotName) g_defaultSlotName = FindDefaultSlot(t.ai);
+                const FallAnim* fa = FallAnimFor(t);
+                g_rollFallBlock = 1;
+                if (fa && fa->land) { g_rollFallAnim.on = true; g_rollFallAnim.landed = false; g_rollFallAnim.t0 = now; g_rollFallAnim.ai = t.ai; g_rollFallAnim.land = fa->land;
+                    static unsigned n = 0; if (++n <= 20) Log("roll off an edge: roll kept, landing armed for %s", fa->pc); }
+            }
+            if (sc.rollFall == 1 && t.actReq && fl.ok && !fl.hit && Rd(t.actReq + 0x90, a2) && (a2 & 4)) {
+                uint32_t code = 0, flg = 0; Rd(t.actReq + 0x8C, code); Rd(t.actReq + 0x54, flg);
+                uint32_t newCode = code & 0xFFF1FFFFu, newAct = a2 & ~4u, nf = flg | sc.landCancelFlags; const uint8_t endState = 7;
+                if (sc.landCancelFlags) WrBytes(t.actReq + 0x54, &nf, 4);
+                if (WrBytes(t.actReq + 0x8C, &newCode, 4) && WrBytes(t.actReq + 0x338, &endState, 1) && WrBytes(t.actReq + 0x90, &newAct, 4)) {
+                    static unsigned n = 0;
+                    if (++n <= 30) Log("roll off an edge: roll ended for the fall (code %08X -> %08X, act %X -> %X, flags %08X)", code, newCode, a2, newAct, flg);
+                    m.rollT0 = -100;   // no more roll stretching
+                    g_rollFallBlock = 1;   // no traversal (jump-down catch) until he lands
+                    if (!g_defaultSlotName) g_defaultSlotName = FindDefaultSlot(t.ai);
+                    const FallAnim* fa = FallAnimFor(t);
+                    if (fa && fa->roll && g_rateOff && Rd(fa->roll + g_rateOff, g_rollFF.rate)) {   // let the game's roll state go: its own fall + landing follow
+                        WrFloat(fa->roll + g_rateOff, g_rollFF.rate * sc.rollOffFF);
+                        g_rollFF.seq = fa->roll; g_rollFF.t0 = now;
+                        static unsigned n = 0; if (++n <= 20) Log("  roll-off: roll animation fast-forwarded so the game falls and lands (%s)", fa->pc);
+                    } else { static unsigned n = 0; if (++n <= 20) Log("  roll-off: no roll animation found for this character"); }
+                }
+            }
         }
     }
     if (!dodging && now - m.rollT0 > 0.1) m.rollT0 = -100;   // the game ended the roll: stop stretching
@@ -1871,7 +2151,7 @@ static void GameTick() {
             else if (r == SW_BLOCKED) {                       // touched something: the rest of this roll is vanilla
                 ++m.blocked; m.rollT0 = -100;
                 static unsigned logged = 0;
-                if (kDiag && logged < 20) { ++logged; Log("roll stretch stopped: hit %d penetrating %d normal Z %.2f", hi.hit, hi.penetrating, hi.nz); }
+                if (kDiagEdge && logged < 20) { ++logged; Log("roll stretch stopped: hit %d penetrating %d normal Z %.2f", hi.hit, hi.penetrating, hi.nz); }
             }
         }
     }
@@ -1911,7 +2191,7 @@ static void GameTick() {
                 mx = now3[0] - pos[0]; my = now3[1] - pos[1]; moved = std::sqrt(mx * mx + my * my);
             }
             static unsigned logged = 0;
-            if (kDiag && logged < 30) { ++logged; Log("edge carry step: %s %.1f of %.1f cm (hit %d normal Z %.2f)", r == SW_CLEAR ? "moved" : "blocked", moved, step, hi.hit, hi.nz); }
+            if (kDiagEdge && logged < 30) { ++logged; Log("edge carry step: %s %.1f of %.1f cm (hit %d normal Z %.2f)", r == SW_CLEAR ? "moved" : "blocked", moved, step, hi.hit, hi.nz); }
             if (r == SW_CLEAR) { m.offPushed += step; m.pushedThisRoll = true; memcpy(pos, now3, 12); }
             else { m.offActive = false; m.offPushed = 999.f; }   // a real wall: leave it to the game
         }
@@ -2055,18 +2335,39 @@ static void HookProcessEvent(void* self, void* fn, void* parms) {
 
 // Detour a function whose first `len` (>= 14) bytes are relocatable instructions: they move into a trampoline that
 // jumps back, and the function starts with jmp [rip+0] -> hook. Returns the trampoline (= the original function).
+// Another mod's detour at the start of a function ("jmp qword ptr [rip+0]; dq target" or "mov rax, imm64; jmp rax"):
+// its target, so our hook can call it and the hooks chain. 0 if the bytes are neither.
+static uintptr_t DetourTarget(const uint8_t* b) {
+    uintptr_t t = 0;
+    if (b[0] == 0xFF && b[1] == 0x25 && *reinterpret_cast<const uint32_t*>(b + 2) == 0) t = *reinterpret_cast<const uint64_t*>(b + 6);
+    else if (b[0] == 0x48 && b[1] == 0xB8 && b[10] == 0xFF && b[11] == 0xE0) t = *reinterpret_cast<const uint64_t*>(b + 2);
+    MEMORY_BASIC_INFORMATION mi;
+    if (!t || !VirtualQuery(reinterpret_cast<void*>(t), &mi, sizeof(mi)) || mi.State != MEM_COMMIT
+        || !(mi.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY))) return 0;
+    return t;
+}
+
+// The patch is "mov rax, imm64; jmp rax" (12 bytes, rest NOPs; rax is free at function entry), not "jmp qword ptr
+// [rip+0]": UE4SS 3.0.1 follows that form to the stored pointer instead of the target and breaks its own hook of the
+// same function (UE4SS issue 1511, seen on ProcessEvent). If another mod hooked the function first, chain after it.
 static void* Detour(uintptr_t target, const uint8_t* prologue, size_t len, void* hook) {
     uint8_t* t = reinterpret_cast<uint8_t*>(target);
-    if (len < 14 || len > 32 || memcmp(t, prologue, len) != 0) return nullptr;
-    uint8_t* tramp = static_cast<uint8_t*>(VirtualAlloc(nullptr, 64, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
-    if (!tramp) return nullptr;
-    memcpy(tramp, t, len);
-    tramp[len] = 0xFF; tramp[len + 1] = 0x25; *reinterpret_cast<uint32_t*>(tramp + len + 2) = 0;      // jmp [rip+0]
-    *reinterpret_cast<uint64_t*>(tramp + len + 6) = reinterpret_cast<uint64_t>(t + len);
+    if (len < 14 || len > 32) return nullptr;
+    uint8_t* tramp = nullptr;
+    if (memcmp(t, prologue, len) == 0) {
+        tramp = static_cast<uint8_t*>(VirtualAlloc(nullptr, 64, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+        if (!tramp) return nullptr;
+        memcpy(tramp, t, len);
+        tramp[len] = 0xFF; tramp[len + 1] = 0x25; *reinterpret_cast<uint32_t*>(tramp + len + 2) = 0;      // jmp [rip+0]
+        *reinterpret_cast<uint64_t*>(tramp + len + 6) = reinterpret_cast<uint64_t>(t + len);
+    } else if (uintptr_t prev = DetourTarget(t)) {
+        tramp = reinterpret_cast<uint8_t*>(prev); len = 12;
+        Log("function at RVA %#llx already hooked by another mod - chaining after it", static_cast<unsigned long long>(target - g_base));
+    } else return nullptr;
     uint8_t patch[32];
     memset(patch, 0x90, len);
-    patch[0] = 0xFF; patch[1] = 0x25; *reinterpret_cast<uint32_t*>(patch + 2) = 0;
-    *reinterpret_cast<uint64_t*>(patch + 6) = reinterpret_cast<uint64_t>(hook);
+    patch[0] = 0x48; patch[1] = 0xB8; *reinterpret_cast<uint64_t*>(patch + 2) = reinterpret_cast<uint64_t>(hook);
+    patch[10] = 0xFF; patch[11] = 0xE0;
     DWORD old;
     if (!VirtualProtect(t, len, PAGE_EXECUTE_READWRITE, &old)) return nullptr;
     memcpy(t, patch, len);
@@ -2101,6 +2402,7 @@ static bool HookParkourTry(void* self, void* pawn, void* req, void* dir, uint8_t
         const SteerTargets& t = g_tg[g_tgFront.load()];
         uint32_t act = 0;
         (void)pawn;
+        if (g_rollFallBlock) return false;                // falling after a roll-off: no jump-down catch
         if (t.actReq && Rd(t.actReq + 0x90, act) && act == 4 && !g_rollEarly) {
             static double lastCounted = -100;
             if (g_ms.rollT0 != lastCounted) { ++g_ms.travBlocks; lastCounted = g_ms.rollT0; }
@@ -2301,22 +2603,34 @@ static bool DropAhead(const float* xf, float angDeg) {
     if (!t.traceFn) return false;
     const float x = xf[0], y = xf[1], z = xf[2], w = xf[3];
     float yaw = std::atan2(2.f * (w * z + x * y), 1.f - 2.f * (y * y + z * z)) + angDeg * 0.0174532925f;
-    float dx = std::cos(yaw), dy = std::sin(yaw), feet = xf[6] - 96.f;   // capsule half height 96
-    for (float d : { 40.f, 80.f, 130.f, 180.f }) {
-        float from[3] = { xf[4] + dx * d, xf[5] + dy * d, feet + 150.f };
+    float dx = std::cos(yaw), dy = std::sin(yaw);
+    // feet from the character's own capsule (centre - 96 cm); the transform the search gets may not be the capsule's
+    float pos[3] = { xf[4], xf[5], xf[6] }, feet = xf[6] - 96.f;
+    if (t.root && t.offRelLoc >= 0 && RdBytes(t.root + t.offRelLoc, pos, 12)) feet = pos[2] - 96.f;
+    char why[200]; int wn = 0; bool res = false;
+    for (float d : { 40.f, 80.f, 120.f, 160.f, 200.f, 240.f, 280.f }) {   // out past the edge (the search reaches ~1.7 m)
+        float from[3] = { pos[0] + dx * d, pos[1] + dy * d, feet + 150.f };
         TraceHit h = TraceDown(t, from, 150.f + 250.f);
-        if (!h.ok) return false;
-        if (!h.hit || feet - h.z > 60.f) return true;
-        if (h.z - feet > 40.f) return false;
+        if (!h.ok) { wn += snprintf(why + wn, sizeof(why) - wn, " %.0f:no trace", d); break; }
+        float rel = h.hit ? h.z - feet : -999.f;
+        wn += snprintf(why + wn, sizeof(why) - wn, " %.0f:%+.0f", d, rel);
+        if (!h.hit || -rel > 45.f) { res = true; break; }
+        if (rel > 40.f) break;
+        if (wn > 140) break;
     }
-    return false;
+    static double lastLog = 0; static unsigned n = 0;
+    double now = GetTickCount64() / 1000.0;
+    if (kDiagEdge && n < 80 && now - lastLog > 0.5) { lastLog = now; ++n; Log("ledge ahead: floor vs feet (cm)%s -> %s (search z %.0f, capsule z %.0f)", why, res ? "DROP" : "not a drop", xf[6], pos[2]); }
+    return res;
 }
 
 static bool HookLedgeDetect(const float* xf, float reach, void* out, void* a4, void* a5, void* a6, void* a7) {
     float used = 0.f;
     bool hit = LedgeSearch(xf, reach, out, a4, a5, a6, a7, &used);
     const float k = g_steer.dropPromptReach;
-    if (hit && g_enabled && k < 1.f && xf && !g_handOn && DropAhead(xf, used)) {   // a drop: it must be closer than other ledges
+    bool drop = hit && g_enabled && xf && DropAhead(xf, used);
+    if (drop) { LARGE_INTEGER f, c; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&c); g_ledgeDropT.store((double)c.QuadPart / (double)f.QuadPart); }
+    if (drop && k < 1.f && !g_handOn) {   // a drop: it must be closer than other ledges
         hit = LedgeSearch(xf, reach * k, out, a4, a5, a6, a7, &used);
         static unsigned n = 0;
         if (!hit && ++n <= 20) Log("drop prompt held back: not within %.0f%% of the reach yet", k * 100.f);
@@ -2748,7 +3062,7 @@ static void ArmWatchpoint() {
 
 static uintptr_t FindGUObjectArray(uintptr_t base);
 static DWORD WINAPI MainThread(LPVOID) {
-    Log("A Bit Better Traversal Movement v1.3.1 running, base=%p", (void*)g_base);
+    Log("A Bit Better Traversal Movement v1.4.0 running, base=%p", (void*)g_base);
     for (int tries = 0; !g_guObjArr.load(); ++tries) {   // builds without a known address: find the object table
         if (tries == 600) { Log("object table (GUObjectArray) not found - the mod is off"); return 0; }
         uintptr_t a = FindGUObjectArray(g_base);
@@ -2871,6 +3185,51 @@ static int ScanPatchDeadzone(float speed) {   // plain function (SEH only): retu
     }
     return n;
 }
+static const float ADJ_ORIG[13] = { 0.f, 1.f, 200.f, 50.f, 1.f, 0.f, -17.f, 2500.f, 0.57f, 1000.f, 500.f, 0.f, 5.f };   // DefaultAdjustLength Param0..12
+static int ScanPatchAdjust(const int* idx, const float* val, int n) {
+    int found = 0; uint8_t* a = nullptr; MEMORY_BASIC_INFORMATION mbi;
+    while (VirtualQuery(a, &mbi, sizeof(mbi))) {
+        uint8_t* b = static_cast<uint8_t*>(mbi.BaseAddress); size_t sz = mbi.RegionSize;
+        if (mbi.State == MEM_COMMIT && mbi.Protect == PAGE_READWRITE && (mbi.Type == MEM_PRIVATE || mbi.Type == MEM_MAPPED)) {
+            __try {
+                const uint32_t key = 0x451C4000;   // 2500.0f = Param7
+                uint32_t* w = reinterpret_cast<uint32_t*>(b); size_t nw = sz / 4;
+                for (size_t i = 7; i + 6 < nw; ++i) {
+                    if (w[i] != key) continue;
+                    float* p = reinterpret_cast<float*>(w + i - 7);
+                    if (memcmp(p, ADJ_ORIG, sizeof(ADJ_ORIG)) != 0) continue;
+                    for (int k = 0; k < n; ++k) p[idx[k]] = val[k];
+                    ++found;
+                }
+            } __except (EXCEPTION_EXECUTE_HANDLER) {}
+        }
+        a = b + sz;
+        if (reinterpret_cast<uintptr_t>(a) >= 0x7FFFFFFF0000ull) break;
+    }
+    return found;
+}
+static DWORD WINAPI CollisionPatchThread(LPVOID) {
+    wchar_t path[MAX_PATH]; IniPath(path, L"TraversalSpeed.ini");
+    wchar_t v[256];
+    if (!GetPrivateProfileStringW(L"camera", L"collision_params", L"", v, 256, path) || !v[0]) return 0;
+    int idx[13]; float val[13]; int n = 0;
+    for (wchar_t* s = v; *s && n < 13; ) {
+        int i = (int)wcstol(s, &s, 10); if (*s != L':') break; ++s;
+        float f = (float)wcstod(s, &s); if (i >= 0 && i < 13) { idx[n] = i; val[n] = f; ++n; }
+        while (*s == L',' || *s == L' ') ++s;
+    }
+    if (!n) return 0;
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    ULONGLONG t0 = GetTickCount64(); int found = 0;
+    while (GetTickCount64() - t0 < 180000) {
+        int k = ScanPatchAdjust(idx, val, n);
+        if (k) { found += k; Log("camera: collision_params applied to %d cop%s (%d values) %.1f s after start", k, k == 1 ? "y" : "ies", n, (GetTickCount64() - t0) / 1000.0); }
+        if (found && GetTickCount64() - t0 > 30000) break;
+        Sleep(found ? 2000 : 100);
+    }
+    if (!found) Log("camera: DefaultAdjustLength row not found - collision_params not applied");
+    return 0;
+}
 static DWORD WINAPI CameraPatchThread(LPVOID) {
     wchar_t path[MAX_PATH]; IniPath(path, L"TraversalSpeed.ini");
     wchar_t v[32];
@@ -2907,7 +3266,7 @@ BOOL APIENTRY DllMain(HMODULE mod, DWORD reason, LPVOID) {
         if (!m || GetLastError() == ERROR_ALREADY_EXISTS) return TRUE;
         wchar_t path[MAX_PATH]; IniPath(path, L"TraversalSpeed.log");
         g_log = _wfopen(path, L"w");
-        Log("A Bit Better Traversal Movement v1.3.1 loaded");
+        Log("A Bit Better Traversal Movement v1.4.0 loaded");
         g_base = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
         if (!IsSupportedBuild(g_base)) {
             Log("this game version is not supported (game update?) - the mod is off, the game runs unmodified");
@@ -2923,6 +3282,7 @@ BOOL APIENTRY DllMain(HMODULE mod, DWORD reason, LPVOID) {
         InstallAutoTraversalGate(g_base);
         InstallPromptReach(g_base);
         { HANDLE c = CreateThread(nullptr, 0, CameraPatchThread, nullptr, 0, nullptr); if (c) CloseHandle(c); }
+        { HANDLE c = CreateThread(nullptr, 0, CollisionPatchThread, nullptr, 0, nullptr); if (c) CloseHandle(c); }
         HANDLE h = CreateThread(nullptr, 0, MainThread, nullptr, 0, nullptr);
         if (h) CloseHandle(h);
     }

@@ -1,5 +1,24 @@
 A Bit Better Traversal Movement - changelog
 
+1.4.0 (2026-12-16)
+- Roll-offs fall and land ([roll] fall_after_roll_off=1, fall_min_height=200, fall_roll_speed=3): when a roll leaves
+  the ground with no floor within fall_min_height below the feet, the dodge action is ended the game's own way (the
+  landing-cancel end sequence on the dodge bit) and the rest of the roll animation (N_Avoid01_0) plays at
+  fall_roll_speed, so the game's own fall loop and landing follow. Traversals are blocked until he lands, so the
+  fall isn't caught by a jump-down. 0 = the 1.3 behaviour.
+- A roll that starts within 0.35 s of the ledge search finding a drop never turns into a jump-down (it rolls off).
+- Big landings ([transitions] big_landing_height=300, big_landing_move_after=0.45): after a fall of more than
+  big_landing_height cm, the stick ends the landing only after big_landing_move_after seconds; the button any time.
+- Landing steering after touchdown only during landing rolls (action 4).
+- Drop detection for jump-down prompts: feet height from the character's capsule (the ledge-search transform sits
+  88 cm lower), floor sampled out to 2.8 m; drop_prompt_reach default 0.6 -> 0.45.
+- [speed] short_fall / short_fall_height: optional extra speed for the arms-up fall start (N_Fall01_0 / N_Fall10_0)
+  on drops shorter than short_fall_height (default 1 = off). [traversal] short_fall_blend=0.25: minimum pose blend
+  time during short traversal falls.
+- Hooks: 12-byte "mov rax, imm64; jmp rax" instead of "jmp qword ptr [rip+0]" (UE4SS 3.0.1 misreads the latter,
+  UE4SS issue 1511, and breaks its own ProcessEvent hook), and chaining after another mod's detour at the same
+  function instead of refusing to hook.
+
 1.3.1 (2026-11-26)
 - Roll-offs onto the walkable area ([roll] max_drop_walkable=2500): when the floor isn't within max_drop, the roll
   edge checks trace down to max_drop_walkable and ask the game's navigation system (ProjectPointToNavigation on the
